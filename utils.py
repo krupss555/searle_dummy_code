@@ -24,18 +24,16 @@ def extract_image_features(dataset: Dataset, clip_model: CLIP, batch_size: Optio
     """
     Extracts image features from a dataset using a CLIP model.
     """
-    # Create data loader
     loader = DataLoader(dataset=dataset, batch_size=batch_size,
                         num_workers=num_workers, pin_memory=True, collate_fn=collate_fn)
 
     index_features = []
     index_names = []
     try:
-        print(f"extracting image features {dataset.__class__.__name__} - {dataset.split}")
-    except Exception as e:
+        print(f"Extracting image features {dataset.__class__.__name__} - {dataset.split}")
+    except Exception:
         pass
 
-    # Extract features
     for batch in tqdm(loader):
         images = batch.get('image')
         names = batch.get('image_name')
@@ -59,18 +57,18 @@ def contrastive_loss(v1: torch.Tensor, v2: torch.Tensor, temperature: float) -> 
     Improved contrastive loss with better numerical stability.
     Based on PALAVRA implementation.
     """
-    # Normalize FIRST for numerical stability
+    # Normalize for numerical stability
     v1 = F.normalize(v1, dim=-1, p=2)
     v2 = F.normalize(v2, dim=-1, p=2)
 
     # Compute similarity matrix
     logits = torch.matmul(v1, v2.t()) / temperature
     
-    # Create labels (diagonal elements are positive pairs)
+    # Create labels
     batch_size = v1.size(0)
     labels = torch.arange(batch_size, device=v1.device)
     
-    # Symmetric loss (both directions)
+    # Symmetric loss
     loss_i2j = F.cross_entropy(logits, labels)
     loss_j2i = F.cross_entropy(logits.t(), labels)
     
@@ -81,7 +79,7 @@ def contrastive_loss(v1: torch.Tensor, v2: torch.Tensor, temperature: float) -> 
 
 def cosine_similarity_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """
-    Direct cosine similarity loss - simpler and more stable than CosineEmbeddingLoss.
+    Direct cosine similarity loss - simpler and more stable.
     Minimizes (1 - cosine_similarity).
     """
     pred = F.normalize(pred, dim=-1, p=2)
@@ -96,18 +94,21 @@ def cosine_similarity_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Te
     return loss
 
 
-# === START: UPDATED FUNCTION ===
 @torch.no_grad()
 def extract_pseudo_tokens_with_phi(clip_model: CLIP, phi: nn.Module, dataset: Dataset):
     """
-    FIXED: Return raw multi-tokens WITHOUT averaging!
+    ✅ FIXED: Return raw multi-tokens WITHOUT averaging!
+    
+    If single token: [N, D]
+    If multi-token: [N, K, D] ← KEEP THIS SHAPE!
     """
     data_loader = DataLoader(
         dataset=dataset, 
         batch_size=32, 
         num_workers=10, 
         pin_memory=False,
-        collate_fn=collate_fn
+        collate_fn=collate_fn,
+        shuffle=False
     )
     predicted_tokens = []
     names_list = []
@@ -115,32 +116,36 @@ def extract_pseudo_tokens_with_phi(clip_model: CLIP, phi: nn.Module, dataset: Da
     print(f"Extracting tokens using {phi.__class__.__name__}")
     
     for batch in tqdm(data_loader):
-        images = batch.get('image') or batch.get('reference_image')
-        names = batch.get('image_name') or batch.get('reference_name')
+        images = batch.get('reference_image')
+        if images is None:
+            images = batch.get('image')
         
+        names = batch.get('reference_name')
+        if names is None:
+            names = batch.get('image_name')
+        
+        if images is None or names is None:
+            continue
+            
         images = images.to(device)
         image_features = clip_model.encode_image(images)
         
         batch_predicted_tokens = phi(image_features)
-                
-        # === CRITICAL: DO NOT AVERAGE - Keep multi-tokens as is! ===
-        # If single token: [B, D]
-        # If multi-token: [B, K, D] ← KEEP THIS SHAPE!
-                
+        
+        # ✅ CRITICAL: DO NOT AVERAGE - Keep multi-tokens as is!
         predicted_tokens.append(batch_predicted_tokens.cpu())
         names_list.extend(names)
 
-    # Stack tokens
+    # Stack tokens properly
     if not predicted_tokens:
         return torch.empty(0), []
         
-    if predicted_tokens[0].dim() == 2:  # Single token
+    if predicted_tokens[0].dim() == 2:  # Single token [B, D]
         predicted_tokens = torch.vstack(predicted_tokens)  # [N, D]
-    else:  # Multi-token
+    else:  # Multi-token [B, K, D]
         predicted_tokens = torch.cat(predicted_tokens, dim=0)  # [N, K, D]
         
     return predicted_tokens, names_list
-# === END: UPDATED FUNCTION ===
 
 
 class CustomTensorDataset(Dataset):
@@ -153,9 +158,10 @@ class CustomTensorDataset(Dataset):
         self.names = names
 
     def __getitem__(self, index) -> dict:
-        return {'image': self.images[index],
-                'image_name': self.names[index]
-                }
+        return {
+            'image': self.images[index],
+            'image_name': self.names[index]
+        }
 
     def __len__(self):
         return len(self.images)
@@ -163,7 +169,7 @@ class CustomTensorDataset(Dataset):
 
 def get_templates():
     """
-    Return a list of templates
+    Return a list of templates for textual inversion.
     Same templates as in PALAVRA: https://arxiv.org/abs/2204.01694
     """
     return [
@@ -204,6 +210,9 @@ def get_cosine_schedule_with_warmup(optimizer, num_warmup_steps: int, num_traini
         num_warmup_steps: Number of steps for linear warmup
         num_training_steps: Total number of training steps
         min_lr_ratio: Minimum learning rate as a ratio of initial lr (default: 0.01)
+    
+    Returns:
+        LambdaLR scheduler
     """
     def lr_lambda(current_step: int):
         if current_step < num_warmup_steps:

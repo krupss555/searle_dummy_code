@@ -20,22 +20,27 @@ from tqdm import tqdm
 from data_utils import targetpad_transform, PROJECT_ROOT
 from datasets import CIRCODataset, ImageNetDataset
 from encode_with_pseudo_tokens import encode_with_pseudo_tokens
-from phi import Phi, ImprovedPhi, MultiTokenPhi, create_phi
-from utils import collate_fn, extract_image_features, device, CustomTensorDataset, contrastive_loss, \
-    extract_pseudo_tokens_with_phi, cosine_similarity_loss, get_cosine_schedule_with_warmup
+from phi import create_phi
+from utils import (
+    collate_fn, extract_image_features, device, CustomTensorDataset, 
+    contrastive_loss, extract_pseudo_tokens_with_phi, 
+    cosine_similarity_loss, get_cosine_schedule_with_warmup
+)
 from validate import circo_compute_val_metrics
 
 torch.multiprocessing.set_sharing_strategy('file_system')
 
 
-def update_train_running_results(train_running_results, total_loss: torch.Tensor, gpt_loss: torch.Tensor,
-                                 distillation_loss: torch.Tensor, images_in_batch: int):
+def update_train_running_results(train_running_results, total_loss: torch.Tensor, 
+                                 gpt_loss: torch.Tensor, distillation_loss: torch.Tensor,
+                                 diversity_loss: torch.Tensor, images_in_batch: int):
     """
     Update the running results of the training
     """
     train_running_results['accumulated_total_loss'] += total_loss.cpu().detach().item() * images_in_batch
     train_running_results['accumulated_gpt_loss'] += gpt_loss.cpu().detach().item() * images_in_batch
     train_running_results['accumulated_distillation_loss'] += distillation_loss.cpu().detach().item() * images_in_batch
+    train_running_results['accumulated_diversity_loss'] += diversity_loss.cpu().detach().item() * images_in_batch
     train_running_results["images_in_epoch"] += images_in_batch
 
 
@@ -45,9 +50,10 @@ def set_train_bar_description(train_bar, epoch: int, num_epochs: int, train_runn
     """
     train_bar.set_description(
         desc=f"[{epoch}/{num_epochs}] "
-             f"total: {train_running_results['accumulated_total_loss'] / train_running_results['images_in_epoch']:.3f} "
-             f"gpt: {train_running_results['accumulated_gpt_loss'] / train_running_results['images_in_epoch']:.3f} "
-             f"distil: {train_running_results['accumulated_distillation_loss'] / train_running_results['images_in_epoch']:.3f}"
+             f"total: {train_running_results['accumulated_total_loss'] / train_running_results['images_in_epoch']:.3f} | "
+             f"distil: {train_running_results['accumulated_distillation_loss'] / train_running_results['images_in_epoch']:.3f} | "
+             f"gpt: {train_running_results['accumulated_gpt_loss'] / train_running_results['images_in_epoch']:.3f} | "
+             f"div: {train_running_results['accumulated_diversity_loss'] / train_running_results['images_in_epoch']:.4f}"
     )
 
 
@@ -59,13 +65,12 @@ def save_phi(name: str, cur_epoch: int, model_to_save: nn.Module, training_path:
     models_path.mkdir(exist_ok=True, parents=True)
     model_name = model_to_save.__class__.__name__
     
-    # Get state dict - this already includes token_aggregation_weights if it's a parameter
     state_dict = model_to_save.state_dict()
     
     save_dict = {
         'epoch': cur_epoch,
         model_name: state_dict,
-        'model_state_dict': state_dict,  # Also save under this key for compatibility
+        'model_state_dict': state_dict,
     }
     
     torch.save(save_dict, str(models_path / f'{name}.pt'))
@@ -125,27 +130,28 @@ def get_model_oti_tokens_preprocess(args, clip_model_name: str, exp_name: str, g
     return clip_model, preprocess, training_path, concept_to_phrases, concepts_to_filter_out, names_list, oti_tokens
 
 
-def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi: nn.Module, lambda_distil: float,
-                    lambda_gpt: float, name_to_concepts: Dict[str, List[str]], concept_to_phrases: Dict[str, List[str]],
-                    num_epochs: int, optimizer: optim.Optimizer, scaler: GradScaler, temperature: float,
-                    top_k_concepts: int, training_log_frame: pd.DataFrame, training_path: Path,
-                    concepts_to_filter_out: Set[str], names_list: List[str], oti_pseudo_tokens: torch.Tensor,
-                    scheduler=None, use_improved_losses: bool = True) -> pd.DataFrame:
+def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi: nn.Module, 
+                    lambda_distil: float, lambda_gpt: float, name_to_concepts: Dict[str, List[str]], 
+                    concept_to_phrases: Dict[str, List[str]], num_epochs: int, optimizer: optim.Optimizer, 
+                    scaler: GradScaler, temperature: float, top_k_concepts: int, 
+                    training_log_frame: pd.DataFrame, training_path: Path, 
+                    concepts_to_filter_out: Set[str], names_list: List[str], 
+                    oti_pseudo_tokens: torch.Tensor, scheduler=None, 
+                    experiment=None, num_tokens: int = 1) -> pd.DataFrame:
     
     with experiment.train():
         phi.train()
 
-        # Use improved loss functions
-        if use_improved_losses:
-            distillation_criterion = contrastive_loss
-            gpt_criterion = cosine_similarity_loss
-        else:
-            distillation_criterion = contrastive_loss
-            gpt_criterion = nn.CosineEmbeddingLoss()
-            gpt_criterion_target = torch.as_tensor([1], device=device)
+        distillation_criterion = contrastive_loss
+        gpt_criterion = cosine_similarity_loss
 
-        train_running_results = {'images_in_epoch': 0, 'accumulated_total_loss': 0, 'accumulated_gpt_loss': 0,
-                                 'accumulated_distillation_loss': 0}
+        train_running_results = {
+            'images_in_epoch': 0, 
+            'accumulated_total_loss': 0, 
+            'accumulated_gpt_loss': 0,
+            'accumulated_distillation_loss': 0,
+            'accumulated_diversity_loss': 0
+        }
 
         train_bar = tqdm(train_loader, ncols=150)
         for idx, batch in enumerate(train_bar):
@@ -155,7 +161,7 @@ def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi:
             images_in_batch = images_features.size(0)
             step = len(train_bar) * (epoch - 1) + idx
             
-            optimizer.zero_grad(set_to_none=True)  # More efficient
+            optimizer.zero_grad(set_to_none=True)
 
             # Get the concepts for the current batch
             batch_concepts = [random.choice(name_to_concepts[name][:top_k_concepts]) for name in names]
@@ -168,59 +174,22 @@ def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi:
                 # Get the estimated tokens using Phi
                 estimated_tokens = phi(images_features)
                 
-                # Handle multi-token output
+                # Check if multi-token
                 is_multi_token = estimated_tokens.dim() == 3
+                actual_num_tokens = estimated_tokens.shape[1] if is_multi_token else 1
 
                 # ===== DISTILLATION LOSS =====
                 distillation_loss = torch.tensor(0.0, device=device)
                 if lambda_distil > 0:
                     target_oti_tokens = torch.vstack(
-                        [oti_pseudo_tokens[names_list.index(ref)].unsqueeze(0) for ref in names])
+                        [oti_pseudo_tokens[names_list.index(ref)].unsqueeze(0) for ref in names]
+                    )
                     
                     if is_multi_token:
-                        # Check if aggregation weights exist, if not create them
-                        if not hasattr(phi, 'token_aggregation_weights'):
-                            num_tokens = estimated_tokens.size(1)
-                            # Create as a parameter and add to model
-                            phi.token_aggregation_weights = nn.Parameter(
-                                torch.ones(num_tokens, device=device) / num_tokens
-                            )
-                            # Register it properly in the module
-                            phi.register_parameter('token_aggregation_weights', phi.token_aggregation_weights)
-                            # Add to optimizer
-                            optimizer.add_param_group({
-                                'params': [phi.token_aggregation_weights],
-                                'lr': optimizer.param_groups[0]['lr']
-                            })
-                            print(f"Created token_aggregation_weights parameter with shape {phi.token_aggregation_weights.shape}")
-                        
-                        # Method 1: Weighted aggregation loss
-                        agg_weights = torch.softmax(phi.token_aggregation_weights, dim=0)
-                        estimated_tokens_agg = torch.einsum('bnd,n->bd', estimated_tokens, agg_weights)
-                        loss_agg = distillation_criterion(target_oti_tokens, estimated_tokens_agg, temperature)
-                        
-                        # Method 2: Per-token loss with augmentation
-                        num_tokens = estimated_tokens.size(1)
-                        target_expanded = target_oti_tokens.unsqueeze(1).expand(-1, num_tokens, -1)
-                        
-                        # Add small noise to create diverse targets
-                        noise = torch.randn_like(target_expanded) * 0.03
-                        target_augmented = torch.nn.functional.normalize(target_expanded + noise, dim=-1)
-                        
-                        loss_per_token = 0
-                        for i in range(num_tokens):
-                            loss_per_token += distillation_criterion(
-                                target_augmented[:, i, :],
-                                estimated_tokens[:, i, :],
-                                temperature * 0.7  # Lower temp for per-token
-                            )
-                        loss_per_token /= num_tokens
-                        
-                        # Combined distillation loss
-                        distillation_loss = 0.6 * loss_agg + 0.4 * loss_per_token
-                        
+                        # Use ONLY first token for distillation (OTI has 1 token)
+                        first_tokens = estimated_tokens[:, 0, :]
+                        distillation_loss = distillation_criterion(target_oti_tokens, first_tokens, temperature)
                     else:
-                        # Single token: standard distillation
                         distillation_loss = distillation_criterion(target_oti_tokens, estimated_tokens, temperature)
 
                 # ===== GPT REGULARIZATION LOSS =====
@@ -235,54 +204,42 @@ def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi:
 
                     gpt_phrases_embeddings = clip_model.encode_text(tokenized_reg_gpt_phrases)
                     
-                    # Use first token for GPT loss if multi-token
-                    tokens_for_gpt = estimated_tokens[:, 0, :] if is_multi_token else estimated_tokens
+                    # For GPT loss, use ONLY first token
+                    if is_multi_token:
+                        tokens_for_gpt = estimated_tokens[:, 0:1, :]  # [B, 1, D]
+                    else:
+                        tokens_for_gpt = estimated_tokens.unsqueeze(1)  # [B, 1, D]
                     
                     gpt_pseudo_tokens_phrases_embeddings = encode_with_pseudo_tokens(
-                        clip_model, tokenized_tokens_gpt_phrases, tokens_for_gpt)
+                        clip_model, tokenized_tokens_gpt_phrases, tokens_for_gpt, num_tokens=1
+                    )
                     
-                    if use_improved_losses:
-                        gpt_loss = gpt_criterion(gpt_pseudo_tokens_phrases_embeddings, gpt_phrases_embeddings)
+                    gpt_loss = gpt_criterion(gpt_pseudo_tokens_phrases_embeddings, gpt_phrases_embeddings)
+
+                # ===== DIVERSITY LOSS =====
+                diversity_loss = torch.tensor(0.0, device=device)
+                if is_multi_token and actual_num_tokens > 1:
+                    if hasattr(phi, 'compute_diversity_loss'):
+                        diversity_loss = phi.compute_diversity_loss(estimated_tokens)
                     else:
-                        gpt_loss = gpt_criterion(gpt_phrases_embeddings, gpt_pseudo_tokens_phrases_embeddings,
-                                                 gpt_criterion_target)
+                        # Fallback: compute manually
+                        tokens_norm = torch.nn.functional.normalize(estimated_tokens, dim=-1, p=2)
+                        sim_matrix = torch.bmm(tokens_norm, tokens_norm.transpose(1, 2))
+                        batch_size, num_toks, _ = sim_matrix.shape
+                        mask = ~torch.eye(num_toks, dtype=torch.bool, device=device)
+                        mask = mask.unsqueeze(0).expand(batch_size, -1, -1)
+                        off_diag_sim = sim_matrix[mask].reshape(batch_size, num_toks, num_toks - 1)
+                        diversity_loss = (off_diag_sim ** 2).mean()
 
                 # ===== TOTAL LOSS =====
-                total_loss = lambda_distil * distillation_loss + lambda_gpt * gpt_loss
-                
-                # Add token diversity regularization for multi-token (ORIGINAL)
-                if is_multi_token and estimated_tokens.size(1) > 1:
-                    tokens_norm = torch.nn.functional.normalize(estimated_tokens, dim=-1)
-                    # Compute pairwise similarity
-                    similarity_matrix = torch.einsum('bnd,bmd->bnm', tokens_norm, tokens_norm)
-                    
-                    # Penalize high off-diagonal similarity (encourage diversity)
-                    batch_size = similarity_matrix.size(0)
-                    num_tokens_div = similarity_matrix.size(1)
-                    
-                    # Create mask for off-diagonal elements
-                    mask = ~torch.eye(num_tokens_div, dtype=torch.bool, device=device)
-                    off_diag_sim = similarity_matrix[:, mask].reshape(batch_size, num_tokens_div, num_tokens_div - 1)
-                    
-                    # Diversity loss: penalize high similarity between different tokens
-                    diversity_loss = off_diag_sim.abs().mean()
-                    total_loss = total_loss + 0.05 * diversity_loss
-                    experiment.log_metric('step_diversity_loss (original)', diversity_loss.detach().cpu().item(), step=step)
-
-
-                # === START: ADD NOVELTY 3: Diversity Loss ===
-                if is_multi_token and estimated_tokens.size(1) > 1:
-                    if hasattr(phi, 'compute_diversity_loss'):
-                        novelty_diversity_loss = phi.compute_diversity_loss(estimated_tokens)
-                        total_loss = total_loss + 0.1 * novelty_diversity_loss  # Weight: 0.1
-                        # Log it
-                        experiment.log_metric('step_novelty_diversity_loss', novelty_diversity_loss.detach().cpu().item(), step=step)
-                # === END: ADD NOVELTY 3 ===
+                total_loss = (lambda_distil * distillation_loss + 
+                             lambda_gpt * gpt_loss + 
+                             0.15 * diversity_loss)
 
             # Backpropagate and update the weights
             scaler.scale(total_loss).backward()
             
-            # Gradient clipping for stability
+            # Gradient clipping
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(phi.parameters(), max_norm=1.0)
             
@@ -297,12 +254,13 @@ def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi:
             experiment.log_metric('step_total_loss', total_loss.detach().cpu().item(), step=step)
             experiment.log_metric('step_gpt_loss', gpt_loss.detach().cpu().item(), step=step)
             experiment.log_metric('step_distillation_loss', distillation_loss.detach().cpu().item(), step=step)
+            experiment.log_metric('step_diversity_loss', diversity_loss.detach().cpu().item(), step=step)
             
             if scheduler is not None:
                 experiment.log_metric('learning_rate', scheduler.get_last_lr()[0], step=step)
 
-            update_train_running_results(train_running_results, total_loss, gpt_loss, distillation_loss,
-                                         images_in_batch)
+            update_train_running_results(train_running_results, total_loss, gpt_loss, 
+                                        distillation_loss, diversity_loss, images_in_batch)
             set_train_bar_description(train_bar, epoch, num_epochs, train_running_results)
 
         # Epoch logging
@@ -312,17 +270,24 @@ def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi:
             train_running_results['accumulated_gpt_loss'] / train_running_results['images_in_epoch'])
         epoch_distillation_loss = float(
             train_running_results['accumulated_distillation_loss'] / train_running_results['images_in_epoch'])
+        epoch_diversity_loss = float(
+            train_running_results['accumulated_diversity_loss'] / train_running_results['images_in_epoch'])
 
         experiment.log_metric('epoch_total_loss', epoch_total_loss, epoch=epoch)
         experiment.log_metric('epoch_gpt_loss', epoch_gpt_loss, epoch=epoch)
         experiment.log_metric('epoch_distillation_loss', epoch_distillation_loss, epoch=epoch)
+        experiment.log_metric('epoch_diversity_loss', epoch_diversity_loss, epoch=epoch)
 
         # Training CSV logging
         training_log_frame = pd.concat(
             [training_log_frame,
-             pd.DataFrame(data={'epoch': epoch, 'epoch_total_loss': epoch_total_loss,
-                                'epoch_gpt_loss': epoch_gpt_loss, 'epoch_distillation_loss': epoch_distillation_loss},
-                          index=[0])])
+             pd.DataFrame(data={
+                 'epoch': epoch, 
+                 'epoch_total_loss': epoch_total_loss,
+                 'epoch_gpt_loss': epoch_gpt_loss, 
+                 'epoch_distillation_loss': epoch_distillation_loss,
+                 'epoch_diversity_loss': epoch_diversity_loss
+             }, index=[0])])
         training_log_frame.to_csv(str(training_path / 'train_metrics.csv'), index=False)
         
         return training_log_frame
@@ -330,8 +295,8 @@ def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi:
 
 def train_phi(args):
     clip_model, preprocess, training_path, concept_to_phrases, concepts_to_filter_out, names_list, oti_tokens = \
-        get_model_oti_tokens_preprocess(args, args.clip_model_name, args.exp_name, args.gpt_exp_name, args.oti_exp_name,
-                                        args.preprocess_type)
+        get_model_oti_tokens_preprocess(args, args.clip_model_name, args.exp_name, args.gpt_exp_name, 
+                                       args.oti_exp_name, args.preprocess_type)
 
     # Define the phi model based on phi_type
     embedding_dim = clip_model.token_embedding.embedding_dim
@@ -361,7 +326,7 @@ def train_phi(args):
     training_image_features, training_image_names = extract_image_features(train_dataset, clip_model)
     training_image_features = training_image_features.cpu()
 
-    # Create a dataloader for the training set for directly yielding the features along with the image names
+    # Create a dataloader for the training set
     tensor_classic_train_dataset = CustomTensorDataset(training_image_features, training_image_names)
     classic_train_loader = DataLoader(dataset=tensor_classic_train_dataset, batch_size=args.batch_size,
                                       num_workers=args.num_workers, pin_memory=True, collate_fn=collate_fn,
@@ -372,7 +337,7 @@ def train_phi(args):
                                       f"{args.clip_model_name.replace('/', '')}_top_250_ensembling_image_texts.csv")
     name_to_concepts = {str(el[0]): el[1:] for el in similar_concepts_df.values.tolist()}
 
-    # Define CIRCO validation set (CHANGED FROM CIRR)
+    # Define CIRCO validation set
     circo_relative_val_dataset = CIRCODataset(args.circo_dataset_path, 'val', 'relative', preprocess)
     circo_classic_val_dataset = CIRCODataset(args.circo_dataset_path, 'val', 'classic', preprocess)
 
@@ -384,6 +349,7 @@ def train_phi(args):
     scaler = GradScaler()
     
     # Create learning rate scheduler with warmup
+    scheduler = None
     if args.use_scheduler:
         num_training_steps = len(classic_train_loader) * args.num_epochs
         num_warmup_steps = args.warmup_epochs * len(classic_train_loader)
@@ -394,8 +360,6 @@ def train_phi(args):
             num_training_steps=num_training_steps,
             min_lr_ratio=0.01
         )
-    else:
-        scheduler = None
 
     # Define dataframes for CSV logging
     training_log_frame = pd.DataFrame()
@@ -411,10 +375,11 @@ def train_phi(args):
             classic_train_loader, clip_model, epoch, phi, args.lambda_distil, args.lambda_gpt,
             name_to_concepts, concept_to_phrases, args.num_epochs, optimizer,
             scaler, args.temperature, args.top_k_concepts, training_log_frame, training_path,
-            concepts_to_filter_out, names_list, oti_tokens, scheduler, args.use_improved_losses
+            concepts_to_filter_out, names_list, oti_tokens, scheduler, 
+            experiment, args.num_tokens
         )
 
-        # Validation on CIRCO (CHANGED FROM CIRR)
+        # Validation on CIRCO
         if epoch % args.validation_frequency == 0:
             print(f"\n{'='*80}")
             print(f"Running CIRCO validation at epoch {epoch}")
@@ -433,7 +398,8 @@ def train_phi(args):
                 circo_results_dict = circo_compute_val_metrics(
                     circo_relative_val_dataset, clip_model,
                     circo_val_index_features, circo_val_index_names,
-                    circo_val_ref_names_list, circo_val_pseudo_tokens
+                    circo_val_ref_names_list, circo_val_pseudo_tokens, 
+                    num_tokens=args.num_tokens
                 )
 
                 print(json.dumps(circo_results_dict, indent=4))
@@ -470,44 +436,42 @@ def parse_args():
     
     # Model architecture
     parser.add_argument("--phi-type", default="original", type=str, 
-                        choices=['original', 'improved', 'multi_token'],
-                        help="Phi architecture: original (baseline), improved (with LayerNorm), multi_token (with cross-attention)")
+                        choices=['original', 'multi_token'],
+                        help="Phi architecture")
     parser.add_argument("--num-tokens", default=1, type=int,
-                        help="Number of tokens for multi_token phi (default: 1)")
+                        help="Number of tokens for multi_token phi")
     parser.add_argument("--phi-dropout", default=0.3, type=float, 
                         help="Dropout probability for the phi network")
     
     # Training hyperparameters
-    parser.add_argument("--batch-size", default=128, type=int, help="Phi training batch size")
+    parser.add_argument("--batch-size", default=64, type=int, help="Phi training batch size")
     parser.add_argument("--num-workers", default=10, type=int, help="Number of workers")
-    parser.add_argument("--learning-rate", default=5e-5, type=float, help="Learning rate")
+    parser.add_argument("--learning-rate", default=1e-4, type=float, help="Learning rate")
     parser.add_argument("--weight-decay", type=float, default=0.01, help="Weight decay")
-    parser.add_argument("--num-epochs", default=50, type=int, help="Number training epochs")
+    parser.add_argument("--num-epochs", default=100, type=int, help="Number training epochs")
     
     # Loss hyperparameters
     parser.add_argument("--lambda-distil", type=float, default=1.0, help="Distillation loss weight")
-    parser.add_argument("--lambda-gpt", type=float, default=0.25, help="GPT loss weight")
+    parser.add_argument("--lambda-gpt", type=float, default=0.5, help="GPT loss weight")
     parser.add_argument("--temperature", default=0.07, type=float, help="Distillation loss temperature")
-    parser.add_argument("--use-improved-losses", action='store_true', default=True,
-                        help="Use improved loss functions (cosine similarity instead of CosineEmbeddingLoss)")
     
     # Scheduler
     parser.add_argument("--use-scheduler", action='store_true', default=True,
                         help="Use learning rate scheduler with warmup")
-    parser.add_argument("--warmup-epochs", type=int, default=2,
+    parser.add_argument("--warmup-epochs", type=int, default=5,
                         help="Number of warmup epochs for scheduler")
     
     # Validation and saving
-    parser.add_argument("--validation-frequency", default=1, type=int, help="Validation frequency expressed in epochs")
-    parser.add_argument("--save-frequency", default=5, type=int, help="Saving frequency expressed in epochs")
+    parser.add_argument("--validation-frequency", default=1, type=int, help="Validation frequency in epochs")
+    parser.add_argument("--save-frequency", default=5, type=int, help="Saving frequency in epochs")
     parser.add_argument("--save-training", dest="save_training", action='store_true',
-                        help="Whether save the model checkpoints or not")
-    parser.add_argument("--top-k-concepts", type=int, default=150, help="Number of concepts associated to each image")
+                        help="Whether to save model checkpoints")
+    parser.add_argument("--top-k-concepts", type=int, default=150, help="Number of concepts per image")
 
     # Logging
-    parser.add_argument("--api-key", type=str, help="Api for Comet logging")
-    parser.add_argument("--workspace", type=str, help="Workspace of Comet logging")
-    parser.add_argument("--seed", type=int, default=42, help="seed for reproducibility")
+    parser.add_argument("--api-key", type=str, help="API key for Comet logging")
+    parser.add_argument("--workspace", type=str, help="Workspace for Comet logging")
+    parser.add_argument("--seed", type=int, default=42, help="Seed for reproducibility")
 
     return parser.parse_args()
 
@@ -524,12 +488,13 @@ if __name__ == '__main__':
             disabled=False
         )
     else:
-        print("Comet logging DISABLED, to enable it please provide an api key and a workspace")
+        print("Comet logging DISABLED")
         experiment = Experiment(
             api_key="",
-            project_name=f"",
+            project_name="",
             workspace="",
-            disabled=True)
+            disabled=True
+        )
 
     experiment.set_name(args.exp_name)
 
