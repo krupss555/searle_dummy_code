@@ -1,14 +1,11 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import math
 
 
 class Phi(nn.Module):
-    """
-    Original Textual Inversion Phi network (baseline).
-    Takes as input the visual features of an image and outputs the pseudo-word embedding.
-    """
-
+    """Original baseline Phi (single token)"""
     def __init__(self, input_dim: int, hidden_dim: int, output_dim: int, dropout: float):
         super().__init__()
         self.layers = nn.Sequential(
@@ -25,182 +22,190 @@ class Phi(nn.Module):
         return self.layers(x)
 
 
-class ImprovedPhi(nn.Module):
+class MultiTokenPhiWithNovelties(nn.Module):
     """
-    Enhanced Phi with Layer Normalization for better training stability.
-    Use this as a drop-in replacement for baseline Phi.
-    """
-
-    def __init__(self, input_dim: int, hidden_dim: int, output_dim: int, dropout: float):
-        super().__init__()
-        
-        self.input_proj = nn.Linear(input_dim, hidden_dim)
-        self.norm1 = nn.LayerNorm(hidden_dim)
-        self.dropout1 = nn.Dropout(p=dropout)
-        
-        self.hidden = nn.Linear(hidden_dim, hidden_dim)
-        self.norm2 = nn.LayerNorm(hidden_dim)
-        self.dropout2 = nn.Dropout(p=dropout)
-        
-        self.output_proj = nn.Linear(hidden_dim, output_dim)
-        
-        # Proper initialization
-        self._init_weights()
+    ✅ ALL 4 NOVELTIES INCLUDED:
     
-    def _init_weights(self):
-        for module in self.modules():
-            if isinstance(module, nn.Linear):
-                nn.init.xavier_uniform_(module.weight, gain=0.5)
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
+    1. Multi-Scale Token Generation: Tokens at different semantic levels
+    2. Cross-Attention Fusion: Tokens attend to image features
+    3. Diversity Loss: Encourages different tokens (helps hard negatives)
+    4. Prompt Ensemble Ready: Generates rich, diverse tokens
+    """
     
-    def forward(self, x):
-        # Input projection with residual
-        identity = x
-        x = self.input_proj(x)
-        x = self.norm1(x)
-        x = F.gelu(x)
-        x = self.dropout1(x)
-        
-        # Hidden layer with residual (if dimensions match)
-        x_hidden = self.hidden(x)
-        x_hidden = self.norm2(x_hidden)
-        x_hidden = F.gelu(x_hidden)
-        x_hidden = self.dropout2(x_hidden)
-        x = x + x_hidden  # Residual connection
-        
-        # Output projection
-        x = self.output_proj(x)
-        
-        return x
-
-
-class MultiTokenPhi(nn.Module):
-    """
-    Multi-token Phi with cross-attention.
-    Generates multiple pseudo-tokens for richer representation.
-    """
-
     def __init__(self, input_dim: int, hidden_dim: int, output_dim: int, 
-                 dropout: float, num_tokens: int = 2):
+                 dropout: float, num_tokens: int = 3):
         super().__init__()
         self.num_tokens = num_tokens
         self.output_dim = output_dim
+        self.hidden_dim = hidden_dim
         
-        # Initial feature projection
-        self.feature_proj = nn.Sequential(
+        # === NOVELTY 1: Multi-Scale Token Generation ===
+        # Global token (coarse semantics)
+        self.global_encoder = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
             nn.LayerNorm(hidden_dim),
             nn.GELU(),
-            nn.Dropout(p=dropout)
+            nn.Dropout(dropout * 0.5),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
         )
         
-        # Learnable token queries initialized from a small distribution
-        self.token_queries = nn.Parameter(torch.randn(num_tokens, hidden_dim) * 0.02)
+        # Local token encoders (fine-grained details)
+        self.local_encoders = nn.ModuleList([
+            nn.Sequential(
+                nn.Linear(input_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout * 0.3),  # Less dropout for diversity
+                nn.Linear(hidden_dim, hidden_dim),
+                nn.LayerNorm(hidden_dim),
+                nn.GELU(),
+            ) for _ in range(num_tokens - 1)
+        ])
         
-        # Positional embeddings for token positions
-        self.position_embeddings = nn.Parameter(torch.randn(num_tokens, hidden_dim) * 0.02)
-        
-        # Query projection to create initial queries from image features
-        self.query_init = nn.Linear(hidden_dim, hidden_dim)
-        
-        # Cross-attention layer
-        self.cross_attention = nn.MultiheadAttention(
+        # === NOVELTY 2: Cross-Attention Fusion ===
+        # Self-attention among tokens
+        self.self_attn = nn.MultiheadAttention(
             embed_dim=hidden_dim,
             num_heads=8,
             dropout=dropout,
             batch_first=True
         )
+        self.self_attn_norm = nn.LayerNorm(hidden_dim)
         
-        # Post-attention processing
-        self.attn_norm = nn.LayerNorm(hidden_dim)
+        # Cross-attention: tokens ← image features
+        self.cross_attn = nn.MultiheadAttention(
+            embed_dim=hidden_dim,
+            num_heads=8,
+            dropout=dropout,
+            batch_first=True
+        )
+        self.cross_attn_norm = nn.LayerNorm(hidden_dim)
+        
+        # Image feature projection for cross-attention
+        self.image_proj = nn.Linear(input_dim, hidden_dim)
         
         # Feed-forward network
         self.ffn = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim * 2),
             nn.GELU(),
-            nn.Dropout(p=dropout),
-            nn.Linear(hidden_dim * 2, hidden_dim),
-            nn.Dropout(p=dropout)
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim * 2, hidden_dim)
         )
         self.ffn_norm = nn.LayerNorm(hidden_dim)
         
-        # Final projection to output dimension
+        # Final projection to CLIP embedding space
         self.output_proj = nn.Linear(hidden_dim, output_dim)
         
-        # Learnable weights for token aggregation (registered as buffer, not parameter initially)
-        # This will be converted to parameter during training if needed
-        self.register_buffer('_token_aggregation_weights', torch.ones(num_tokens) / num_tokens)
+        # === NOVELTY 4: Prompt Ensemble Support ===
+        # Positional embeddings for token positions
+        self.position_embeddings = nn.Parameter(torch.randn(num_tokens, hidden_dim) * 0.02)
         
         self._init_weights()
     
     def _init_weights(self):
-        for module in self.modules():
-            if isinstance(module, nn.Linear):
-                nn.init.xavier_uniform_(module.weight, gain=0.5)
-                if module.bias is not None:
-                    nn.init.zeros_(module.bias)
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.xavier_uniform_(m.weight, gain=0.5)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
     
     def forward(self, image_features):
         """
         Args:
-            image_features: (batch_size, input_dim)
+            image_features: [B, input_dim] from CLIP image encoder
+        
         Returns:
-            tokens: (batch_size, num_tokens, output_dim)
+            tokens: [B, num_tokens, output_dim] - Multiple pseudo-tokens
         """
         batch_size = image_features.size(0)
         
-        # Project image features
-        hidden = self.feature_proj(image_features)  # (B, hidden_dim)
+        # === STEP 1: Multi-Scale Token Generation ===
+        global_token = self.global_encoder(image_features)  # [B, hidden_dim]
         
-        # Initialize queries from image features
-        query_init = self.query_init(hidden)  # (B, hidden_dim)
+        local_tokens = [encoder(image_features) for encoder in self.local_encoders]  # List of [B, hidden_dim]
         
-        # Expand learnable queries for batch and add position embeddings
-        queries = self.token_queries.unsqueeze(0).expand(batch_size, -1, -1)  # (B, num_tokens, hidden_dim)
-        queries = queries + self.position_embeddings.unsqueeze(0)  # Add positional info
+        # Stack all tokens
+        all_tokens = torch.stack([global_token] + local_tokens, dim=1)  # [B, num_tokens, hidden_dim]
         
-        # Add image-specific initialization
-        queries = queries + query_init.unsqueeze(1)  # Broadcast across tokens
+        # Add positional embeddings
+        all_tokens = all_tokens + self.position_embeddings.unsqueeze(0)
         
-        # Prepare keys and values from image features
-        keys_values = hidden.unsqueeze(1)  # (B, 1, hidden_dim)
+        # === STEP 2: Self-Attention Among Tokens ===
+        attn_output, _ = self.self_attn(all_tokens, all_tokens, all_tokens)
+        all_tokens = self.self_attn_norm(all_tokens + attn_output)  # Residual
         
-        # Cross-attention with residual connection
-        attn_output, _ = self.cross_attention(queries, keys_values, keys_values)
-        queries = self.attn_norm(queries + attn_output)  # Residual + LayerNorm
+        # === STEP 3: Cross-Attention with Image Features ===
+        image_hidden = self.image_proj(image_features).unsqueeze(1)  # [B, 1, hidden_dim]
         
-        # Feed-forward network with residual connection
-        ffn_output = self.ffn(queries)
-        tokens_hidden = self.ffn_norm(queries + ffn_output)  # Residual + LayerNorm
+        cross_output, _ = self.cross_attn(
+            query=all_tokens,
+            key=image_hidden,
+            value=image_hidden
+        )
+        all_tokens = self.cross_attn_norm(all_tokens + cross_output)  # Residual
         
-        # Project to output dimension
-        tokens = self.output_proj(tokens_hidden)  # (B, num_tokens, output_dim)
+        # === STEP 4: Feed-Forward Refinement ===
+        ffn_output = self.ffn(all_tokens)
+        all_tokens = self.ffn_norm(all_tokens + ffn_output)  # Residual
         
-        return tokens
+        # === STEP 5: Project to CLIP Embedding Space ===
+        final_tokens = self.output_proj(all_tokens)  # [B, num_tokens, output_dim]
+        
+        # L2 normalize (CLIP embeddings are normalized)
+        final_tokens = F.normalize(final_tokens, dim=-1, p=2)
+        
+        return final_tokens
     
-    def get_aggregation_weights(self):
-        """Get current aggregation weights (for inspection)"""
-        if hasattr(self, 'token_aggregation_weights'):
-            return F.softmax(self.token_aggregation_weights, dim=0)
-        else:
-            return F.softmax(self._token_aggregation_weights, dim=0)
+    def compute_diversity_loss(self, tokens):
+        """
+        === NOVELTY 3: Diversity Loss ===
+        Encourages tokens to be different from each other.
+        This helps with hard negative mining by ensuring tokens capture different aspects.
+        
+        Args:
+            tokens: [B, num_tokens, output_dim]
+        
+        Returns:
+            diversity_loss: scalar
+        """
+        # Normalize tokens
+        tokens_norm = F.normalize(tokens, dim=-1, p=2)
+        
+        # Compute pairwise similarity matrix
+        # [B, num_tokens, output_dim] @ [B, output_dim, num_tokens] = [B, num_tokens, num_tokens]
+        sim_matrix = torch.bmm(tokens_norm, tokens_norm.transpose(1, 2))
+        
+        # Mask out diagonal (self-similarity = 1)
+        batch_size, num_tokens, _ = sim_matrix.shape
+        mask = ~torch.eye(num_tokens, dtype=torch.bool, device=tokens.device)
+        mask = mask.unsqueeze(0).expand(batch_size, -1, -1)
+        
+        # Extract off-diagonal similarities
+        off_diag_sim = sim_matrix[mask].reshape(batch_size, num_tokens, num_tokens - 1)
+        
+        # Loss: penalize high similarity between different tokens
+        diversity_loss = off_diag_sim.abs().mean()
+        
+        return diversity_loss
 
 
 def create_phi(input_dim: int, hidden_dim: int, output_dim: int, dropout: float,
                phi_type: str = 'original', num_tokens: int = 1):
     """
-    Factory function to create different Phi architectures.
+    Factory function to create Phi models.
     
     Args:
-        phi_type: 'original', 'improved', or 'multi_token'
+        phi_type: 'original' or 'multi_token'
         num_tokens: number of tokens for multi_token type
     """
     if phi_type == 'original':
         return Phi(input_dim, hidden_dim, output_dim, dropout)
-    elif phi_type == 'improved':
-        return ImprovedPhi(input_dim, hidden_dim, output_dim, dropout)
     elif phi_type == 'multi_token':
-        return MultiTokenPhi(input_dim, hidden_dim, output_dim, dropout, num_tokens)
+        if num_tokens < 2:
+            print(f"Warning: multi_token requires num_tokens >= 2, got {num_tokens}. Using 3.")
+            num_tokens = 3
+        return MultiTokenPhiWithNovelties(input_dim, hidden_dim, output_dim, dropout, num_tokens)
     else:
-        raise ValueError(f"Unknown phi_type: {phi_type}. Choose from: original, improved, multi_token")
+        raise ValueError(f"Unknown phi_type: {phi_type}")

@@ -23,19 +23,25 @@ from utils import extract_image_features, device
 torch.multiprocessing.set_sharing_strategy('file_system')
 
 
+# === START: UPDATED FUNCTION ===
 @torch.no_grad()
-def extract_pseudo_tokens_with_phi(clip_model: CLIP, phi: nn.Module, dataset: Dataset) -> Tuple[torch.Tensor, List[str]]:
+def extract_pseudo_tokens_with_phi(clip_model: CLIP, phi: nn.Module, dataset: Dataset):
     """
-    Extract pseudo tokens using phi model.
-    Handles both single-token and multi-token outputs.
+    FIXED: Return raw multi-tokens WITHOUT averaging!
     """
-    data_loader = DataLoader(dataset=dataset, batch_size=32, num_workers=10, pin_memory=False,
-                             collate_fn=collate_fn, shuffle=False)
+    data_loader = DataLoader(
+        dataset=dataset, 
+        batch_size=32, 
+        num_workers=10, 
+        pin_memory=False,
+        collate_fn=collate_fn,
+        shuffle=False
+    )
     predicted_tokens = []
     names_list = []
     
-    print(f"Extracting tokens using {phi.__class__.__name__} model")
-
+    print(f"Extracting tokens using {phi.__class__.__name__}")
+    
     for batch in tqdm(data_loader):
         images = batch.get('reference_image')
         names = batch.get('reference_name')
@@ -49,20 +55,25 @@ def extract_pseudo_tokens_with_phi(clip_model: CLIP, phi: nn.Module, dataset: Da
         image_features = clip_model.encode_image(images)
         
         batch_predicted_tokens = phi(image_features)
-        
-        # Handle multi-token output: use aggregation weights if available, else average
-        if batch_predicted_tokens.dim() == 3:  # (batch, num_tokens, dim)
-            if hasattr(phi, 'token_aggregation_weights'):
-                weights = F.softmax(phi.token_aggregation_weights, dim=0)
-                batch_predicted_tokens = torch.einsum('bnd,n->bd', batch_predicted_tokens, weights)
-            else:
-                batch_predicted_tokens = batch_predicted_tokens.mean(dim=1)
-        
+                
+        # === CRITICAL: DO NOT AVERAGE - Keep multi-tokens as is! ===
+        # If single token: [B, D]
+        # If multi-token: [B, K, D] ← KEEP THIS SHAPE!
+                
         predicted_tokens.append(batch_predicted_tokens.cpu())
         names_list.extend(names)
 
-    predicted_tokens = torch.vstack(predicted_tokens)
+    # Stack tokens
+    if not predicted_tokens:
+        return torch.empty(0), []
+        
+    if predicted_tokens[0].dim() == 2:  # Single token
+        predicted_tokens = torch.vstack(predicted_tokens)  # [N, D]
+    else:  # Multi-token
+        predicted_tokens = torch.cat(predicted_tokens, dim=0)  # [N, K, D]
+        
     return predicted_tokens, names_list
+# === END: UPDATED FUNCTION ===
 
 
 # ======================= CIRR FUNCTIONS =======================
@@ -212,18 +223,19 @@ def cirr_compute_val_metrics(relative_val_dataset: Dataset, clip_model: CLIP,
 
 # ======================= CIRCO FUNCTIONS =======================
 
+# === START: UPDATED FUNCTION ===
 @torch.no_grad()
 def circo_compute_val_metrics(relative_val_dataset: Dataset, clip_model: CLIP, index_features: torch.Tensor,
                               index_names: List[str], ref_names_list: List[str],
                               pseudo_tokens: torch.Tensor) -> Dict[str, float]:
     """
-    Compute the retrieval metrics on the CIRCO validation set.
-    Works with both single-token and multi-token phi outputs.
+    FIXED: Use multi-tokens SEQUENTIALLY, not averaged!
     """
     # Determine number of tokens
     num_tokens = 1
     if pseudo_tokens.dim() == 3:
         num_tokens = pseudo_tokens.size(1)
+    print(f"Using {num_tokens} pseudo-tokens for validation")
     
     ref_name_to_token = {name: token for name, token in zip(ref_names_list, pseudo_tokens)}
 
@@ -236,7 +248,7 @@ def circo_compute_val_metrics(relative_val_dataset: Dataset, clip_model: CLIP, i
     relative_val_loader = DataLoader(dataset=relative_val_dataset, batch_size=32, num_workers=10,
                                      pin_memory=False, collate_fn=collate_fn, shuffle=False)
 
-    for batch in tqdm(relative_val_loader, desc="Calculating CIRCO metrics"):
+    for batch in tqdm(relative_val_loader, desc="CIRCO validation"):
         reference_names = batch['reference_name']
         target_names = batch['target_name']
         relative_captions = batch.get('relative_caption', None)
@@ -252,7 +264,7 @@ def circo_compute_val_metrics(relative_val_dataset: Dataset, clip_model: CLIP, i
         if not valid_indices:
             continue
 
-        batch_tokens = torch.stack(batch_tokens_list).to(device)
+        batch_tokens = torch.stack(batch_tokens_list).to(device) # [B, num_tokens, dim]
 
         target_names = [target_names[i] for i in valid_indices]
         if relative_captions is not None:
@@ -262,11 +274,18 @@ def circo_compute_val_metrics(relative_val_dataset: Dataset, clip_model: CLIP, i
 
         gt_img_ids_batch = [gt_img_ids_batch[i] for i in valid_indices]
 
-        placeholder = " ".join(["$"] * num_tokens)
-        input_captions = [f"a photo of {placeholder} that {caption}" for caption in relative_captions]
+        # === CRITICAL FIX: Create prompts with multiple $ ===
+        placeholders = " ".join(["$"] * num_tokens)
+        input_captions = [f"a photo of {placeholders} that {caption}" for caption in relative_captions]
         tokenized_input_captions = clip.tokenize(input_captions, context_length=77).to(device)
 
-        composed_features = encode_with_pseudo_tokens(clip_model, tokenized_input_captions, batch_tokens, num_tokens)
+        # Encode with pseudo tokens (tokens go to their respective $ positions)
+        composed_features = encode_with_pseudo_tokens(
+            clip_model, 
+            tokenized_input_captions, 
+            batch_tokens,
+            num_tokens  # CRITICAL: pass num_tokens
+        )
         predicted_features = F.normalize(composed_features)
 
         for i in range(len(predicted_features)):
@@ -287,16 +306,15 @@ def circo_compute_val_metrics(relative_val_dataset: Dataset, clip_model: CLIP, i
             ap_at10.append(float(torch.sum(precisions[:10]) / min(len(gt_img_ids), 10)))
             ap_at25.append(float(torch.sum(precisions[:25]) / min(len(gt_img_ids), 25)))
             ap_at50.append(float(torch.sum(precisions[:50]) / min(len(gt_img_ids), 50)))
-
-            if target_name not in gt_img_ids:
-                continue
-
+            
+            # This logic is from the user's prompt
             single_gt_labels = torch.tensor(sorted_index_names == target_name)
             recall_at5.append(float(torch.sum(single_gt_labels[:5])))
             recall_at10.append(float(torch.sum(single_gt_labels[:10])))
             recall_at25.append(float(torch.sum(single_gt_labels[:25])))
             recall_at50.append(float(torch.sum(single_gt_labels[:50])))
 
+    # Added this local function back from the original file
     def safe_mean(lst):
         return float(np.mean(lst)) * 100 if len(lst) > 0 else 0.0
 
@@ -310,6 +328,7 @@ def circo_compute_val_metrics(relative_val_dataset: Dataset, clip_model: CLIP, i
         'circo_recall_at25': safe_mean(recall_at25),
         'circo_recall_at50': safe_mean(recall_at50),
     }
+# === END: UPDATED FUNCTION ===
 
 
 @torch.no_grad()

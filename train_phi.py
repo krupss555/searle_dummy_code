@@ -250,7 +250,7 @@ def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi:
                 # ===== TOTAL LOSS =====
                 total_loss = lambda_distil * distillation_loss + lambda_gpt * gpt_loss
                 
-                # Add token diversity regularization for multi-token
+                # Add token diversity regularization for multi-token (ORIGINAL)
                 if is_multi_token and estimated_tokens.size(1) > 1:
                     tokens_norm = torch.nn.functional.normalize(estimated_tokens, dim=-1)
                     # Compute pairwise similarity
@@ -267,6 +267,17 @@ def train_one_epoch(train_loader: DataLoader, clip_model: CLIP, epoch: int, phi:
                     # Diversity loss: penalize high similarity between different tokens
                     diversity_loss = off_diag_sim.abs().mean()
                     total_loss = total_loss + 0.05 * diversity_loss
+                    experiment.log_metric('step_diversity_loss (original)', diversity_loss.detach().cpu().item(), step=step)
+
+
+                # === START: ADD NOVELTY 3: Diversity Loss ===
+                if is_multi_token and estimated_tokens.size(1) > 1:
+                    if hasattr(phi, 'compute_diversity_loss'):
+                        novelty_diversity_loss = phi.compute_diversity_loss(estimated_tokens)
+                        total_loss = total_loss + 0.1 * novelty_diversity_loss  # Weight: 0.1
+                        # Log it
+                        experiment.log_metric('step_novelty_diversity_loss', novelty_diversity_loss.detach().cpu().item(), step=step)
+                # === END: ADD NOVELTY 3 ===
 
             # Backpropagate and update the weights
             scaler.scale(total_loss).backward()

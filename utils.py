@@ -96,46 +96,51 @@ def cosine_similarity_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Te
     return loss
 
 
+# === START: UPDATED FUNCTION ===
 @torch.no_grad()
-def extract_pseudo_tokens_with_phi(clip_model: CLIP, phi: nn.Module, dataset: Dataset) -> Tuple[torch.Tensor, List[str]]:
+def extract_pseudo_tokens_with_phi(clip_model: CLIP, phi: nn.Module, dataset: Dataset):
     """
-    Extracts pseudo tokens from a dataset using a CLIP model and a phi model.
-    Handles both single-token and multi-token outputs.
+    FIXED: Return raw multi-tokens WITHOUT averaging!
     """
-    data_loader = DataLoader(dataset=dataset, batch_size=32, num_workers=10, pin_memory=False,
-                             collate_fn=collate_fn)
+    data_loader = DataLoader(
+        dataset=dataset, 
+        batch_size=32, 
+        num_workers=10, 
+        pin_memory=False,
+        collate_fn=collate_fn
+    )
     predicted_tokens = []
     names_list = []
-    print(f"Extracting tokens using {phi.__class__.__name__} model")
+    
+    print(f"Extracting tokens using {phi.__class__.__name__}")
     
     for batch in tqdm(data_loader):
-        images = batch.get('image')
-        names = batch.get('image_name')
-        if images is None:
-            images = batch.get('reference_image')
-        if names is None:
-            names = batch.get('reference_name')
-
+        images = batch.get('image') or batch.get('reference_image')
+        names = batch.get('image_name') or batch.get('reference_name')
+        
         images = images.to(device)
         image_features = clip_model.encode_image(images)
-
+        
         batch_predicted_tokens = phi(image_features)
-        
-        # Handle multi-token output: average pool to single token
-        if batch_predicted_tokens.dim() == 3:  # (batch, num_tokens, dim)
-            # Use learnable aggregation weights if available
-            if hasattr(phi, 'token_aggregation_weights'):
-                weights = F.softmax(phi.token_aggregation_weights, dim=0)
-                batch_predicted_tokens = torch.einsum('bnd,n->bd', batch_predicted_tokens, weights)
-            else:
-                # Simple average pooling
-                batch_predicted_tokens = batch_predicted_tokens.mean(dim=1)
-        
+                
+        # === CRITICAL: DO NOT AVERAGE - Keep multi-tokens as is! ===
+        # If single token: [B, D]
+        # If multi-token: [B, K, D] ← KEEP THIS SHAPE!
+                
         predicted_tokens.append(batch_predicted_tokens.cpu())
         names_list.extend(names)
 
-    predicted_tokens = torch.vstack(predicted_tokens)
+    # Stack tokens
+    if not predicted_tokens:
+        return torch.empty(0), []
+        
+    if predicted_tokens[0].dim() == 2:  # Single token
+        predicted_tokens = torch.vstack(predicted_tokens)  # [N, D]
+    else:  # Multi-token
+        predicted_tokens = torch.cat(predicted_tokens, dim=0)  # [N, K, D]
+        
     return predicted_tokens, names_list
+# === END: UPDATED FUNCTION ===
 
 
 class CustomTensorDataset(Dataset):
